@@ -1,0 +1,22 @@
+# Secrets and environment files
+.env
+*.env
+!.env.example
+
+# SSH keys and certificates
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+*.kubeconfig
+kubeconfig
+
+# Ansible local/retry files
+*.retry
+.ansible/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
