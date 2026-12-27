@@ -1,0 +1,203 @@
+---
+- name: Prepare all nodes for Kubernetes with CRI-O (RHEL 9 / CentOS 9)
+  hosts: all
+  become: true
+  vars:
+    k8s_version: "v1.29"
+    crio_version: "v1.29"
+    cri_socket: "unix:///var/run/crio/crio.sock"
+    firewall_ports:
+      - "6443/tcp"
+      - "2379-2380/tcp"
+      - "10250/tcp"
+      - "10251/tcp"
+      - "10252/tcp"
+      - "10255/tcp"
+      - "5473/tcp"
+
+  tasks:
+    - name: Step 1 - Install kernel headers for running kernel
+      ansible.builtin.shell: "dnf install -y kernel-devel-$(uname -r)"
+      register: kernel_devel_res
+      changed_when: "'Nothing to do.' not in kernel_devel_res.stdout"
+
+    - name: Step 2 - Load required kernel modules immediately
+      ansible.builtin.command: "modprobe {{ item }}"
+      loop:
+        - br_netfilter
+        - ip_vs
+        - ip_vs_rr
+        - ip_vs_wrr
+        - ip_vs_sh
+        - overlay
+      changed_when: false
+
+    - name: Step 2 - Persist kernel modules across reboots
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/kubernetes.conf
+        mode: "0644"
+        content: |
+          br_netfilter
+          ip_vs
+          ip_vs_rr
+          ip_vs_wrr
+          ip_vs_sh
+          overlay
+
+    - name: Step 3 - Configure sysctl parameters for Kubernetes
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/kubernetes.conf
+        mode: "0644"
+        content: |
+          net.ipv4.ip_forward = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.bridge.bridge-nf-call-iptables = 1
+      register: sysctl_conf
+
+    - name: Step 3 - Apply sysctl settings
+      ansible.builtin.command: sysctl --system
+      when: sysctl_conf.changed
+      changed_when: true
+
+    - name: Step 4 - Disable swap immediately
+      ansible.builtin.command: swapoff -a
+      changed_when: false
+
+    - name: Step 4 - Comment out swap entries in /etc/fstab
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^([^#].*\sswap\s+.*)$'
+        replace: '#\1'
+
+    - name: Step 5 - Add CRI-O YUM repository
+      ansible.builtin.copy:
+        dest: /etc/yum.repos.d/cri-o.repo
+        mode: "0644"
+        content: |
+          [cri-o]
+          name=CRI-O
+          baseurl=https://pkgs.k8s.io/addons:/cri-o:/stable:/{{ crio_version }}/rpm/
+          enabled=1
+          gpgcheck=1
+          gpgkey=https://pkgs.k8s.io/addons:/cri-o:/stable:/{{ crio_version }}/rpm/repodata/repomd.xml.key
+
+    - name: Step 5 - Install CRI-O
+      ansible.builtin.dnf:
+        name: cri-o
+        state: present
+        update_cache: true
+
+    - name: Step 5 - Enable and start crio service
+      ansible.builtin.systemd:
+        name: crio.service
+        state: started
+        enabled: true
+
+    - name: Step 6 - Open Kubernetes firewall ports
+      ansible.builtin.shell: |
+        firewall-cmd --zone=public --permanent --add-port={{ item }}
+        firewall-cmd --reload
+      loop: "{{ firewall_ports }}"
+      failed_when: false
+
+    - name: Step 7 - Add Kubernetes YUM repository
+      ansible.builtin.copy:
+        dest: /etc/yum.repos.d/kubernetes.repo
+        mode: "0644"
+        content: |
+          [kubernetes]
+          name=Kubernetes
+          baseurl=https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/rpm/
+          enabled=1
+          gpgcheck=1
+          gpgkey=https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/rpm/repodata/repomd.xml.key
+          exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
+
+    - name: Step 7 - Install kubelet, kubeadm, and kubectl
+      ansible.builtin.dnf:
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+        disable_excludes: kubernetes
+        update_cache: true
+
+    - name: Step 7 - Enable and start kubelet service
+      ansible.builtin.systemd:
+        name: kubelet.service
+        state: started
+        enabled: true
+
+- name: Initialize Kubernetes Control Plane and Calico CNI (Master only)
+  hosts: master
+  become: true
+  vars:
+    pod_network_cidr: "10.244.0.0/16"
+    calico_version: "v3.26.1"
+    cri_socket: "unix:///var/run/crio/crio.sock"
+    kube_user: "{{ ansible_user | default('devops') }}"
+
+  tasks:
+    - name: Step 8 - Pull Kubernetes control-plane images using CRI-O
+      ansible.builtin.command: "kubeadm config images pull --cri-socket {{ cri_socket }}"
+      register: pull_images
+      changed_when: "'Pulled' in pull_images.stdout"
+
+    - name: Step 8 - Initialize kubeadm control plane
+      ansible.builtin.command: >
+        kubeadm init
+        --pod-network-cidr={{ pod_network_cidr }}
+        --cri-socket={{ cri_socket }}
+      args:
+        creates: /etc/kubernetes/admin.conf
+
+    - name: Step 8 - Ensure .kube directory exists for target user
+      ansible.builtin.file:
+        path: "/home/{{ kube_user }}/.kube"
+        state: directory
+        owner: "{{ kube_user }}"
+        group: "{{ kube_user }}"
+        mode: "0755"
+
+    - name: Step 8 - Copy admin.conf to user kubeconfig
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: "/home/{{ kube_user }}/.kube/config"
+        remote_src: true
+        owner: "{{ kube_user }}"
+        group: "{{ kube_user }}"
+        mode: "0600"
+
+    - name: Step 8 - Deploy Calico Tigera Operator
+      ansible.builtin.command: >
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf create -f
+        https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests/tigera-operator.yaml
+      register: tigera_res
+      changed_when: "'created' in tigera_res.stdout"
+      failed_when:
+        - tigera_res.rc != 0
+        - "'AlreadyExists' not in tigera_res.stderr"
+
+    - name: Step 8 - Download Calico custom-resources manifest
+      ansible.builtin.get_url:
+        url: "https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests/custom-resources.yaml"
+        dest: /tmp/calico-custom-resources.yaml
+        mode: "0644"
+
+    - name: Step 8 - Adjust Calico CIDR to match pod network
+      ansible.builtin.replace:
+        path: /tmp/calico-custom-resources.yaml
+        regexp: 'cidr: 192\.168\.0\.0/16'
+        replace: "cidr: {{ pod_network_cidr }}"
+
+    - name: Step 8 - Apply Calico custom resources
+      ansible.builtin.command: >
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf create -f
+        /tmp/calico-custom-resources.yaml
+      register: calico_cr_res
+      changed_when: "'created' in calico_cr_res.stdout"
+      failed_when:
+        - calico_cr_res.rc != 0
+        - "'AlreadyExists' not in calico_cr_res.stderr"
+
