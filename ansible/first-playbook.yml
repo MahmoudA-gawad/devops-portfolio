@@ -1,0 +1,9 @@
+---
+- name: First Ansible Playbook
+  hosts: all
+  tasks:
+    - name: Create a test file in /tmp
+      ansible.builtin.copy:
+        content: "Hello from Ansible!\n"
+        dest: /tmp/ansible-test.txt
+        mode: '0644'
